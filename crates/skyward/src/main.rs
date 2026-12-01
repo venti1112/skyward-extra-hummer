@@ -1011,6 +1011,7 @@ fn recovery() -> Result<()> {
         // kernel finds them, which on some phones is after init has started
         // the recovery service: what is read first is waited for rather than
         // found missing.
+        #[cfg(target_os = "android")]
         wait_for_partitions()?;
         let misc = bcb::misc();
         let message = bcb::read(&misc)?;
