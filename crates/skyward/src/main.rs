@@ -589,13 +589,7 @@ fn bring_up(cfg: &DeviceConfig, slot: skyward_vab::Slot, found: Result<keys::Fou
         skyward_sys::kmsg(&format!("logd not started: {e:#}"))?;
     }
     let services: Vec<Started> = cfg.services.iter().filter(|s| s.runs_on(&props)).cloned().map(Started::from).collect();
-    // The drivers ask for their firmware by name, and the kernel looks only
-    // in folders of its own unless told to pass on what it does not find
-    // there to ueventd, which looks in the recovery's firmware folders.
-    std::fs::write(FIRMWARE_FALLBACK, "1").with_context(|| format!("write 1 to {FIRMWARE_FALLBACK}"))?;
-    if let Some(firmware) = &cfg.firmware {
-        mount_firmware(&firmware.partition)?;
-    }
+    bring_up_firmware(cfg)?;
     for name in &cfg.partitions.mounted {
         let at = skyward_block::fstab::mount(name)?;
         skyward_sys::kmsg(&format!("{name} is mounted on {}", at.display()))?;
@@ -655,6 +649,12 @@ fn bring_up(cfg: &DeviceConfig, slot: skyward_vab::Slot, found: Result<keys::Fou
         skyward_sys::kmsg(&format!("for the phone's keys: {}", line.replace("\n  ", ", ")))?;
     }
     keys::start(&steps, &module_folders(cfg)?)?;
+    // A phone whose chip takes its time to load its firmware has the driver
+    // brought up now, on a thread of its own, so that the WLAN page finds
+    // the interface there rather than waiting for it.
+    if let Some(wlan) = cfg.wlan.as_ref().filter(|w| w.warm_at_startup) {
+        wlan::warm(wlan, module_folders(cfg)?);
+    }
     agree_on_the_notes_key(&registering)
 }
 
@@ -736,6 +736,62 @@ fn agree_on_the_notes_key(registered: &[String]) -> Result<()> {
 #[cfg(target_os = "android")]
 const NOBODY: u32 = u32::MAX;
 
+/// Make the firmware partition reachable to the drivers, and start the
+/// processors the configuration names that asked for their images before it
+/// was mounted. Fastbootd runs without the slot's partitions, but this one
+/// is not among them, and without it the charger's driver never makes the
+/// battery, so the fastboot page would have none to show.
+#[cfg(target_os = "android")]
+fn bring_up_firmware(cfg: &DeviceConfig) -> Result<()> {
+    // The drivers ask for their firmware by name, and the kernel looks only
+    // in folders of its own unless told to pass on what it does not find
+    // there to ueventd, which looks in the recovery's firmware folders.
+    std::fs::write(FIRMWARE_FALLBACK, "1").with_context(|| format!("write 1 to {FIRMWARE_FALLBACK}"))?;
+    if let Some(firmware) = &cfg.firmware {
+        mount_firmware(&firmware.partition)?;
+        start_remoteprocs(&firmware.remoteprocs)?;
+    }
+    Ok(())
+}
+
+/// Where the kernel lists its remoteprocs.
+#[cfg(target_os = "android")]
+const REMOTEPROCS: &str = "/sys/class/remoteproc";
+
+/// Start each processor the configuration names that is not running, now
+/// that the firmware partition is in reach: the kernel asked the firmware
+/// loader for its images as it started, before the partition was mounted,
+/// and does not ask again, so the processor stayed offline. A processor
+/// that cannot be started leaves the recovery usable, so the reason goes
+/// to the kernel log.
+#[cfg(target_os = "android")]
+fn start_remoteprocs(names: &[String]) -> Result<()> {
+    for name in names {
+        let wanted = format!("remoteproc-{name}");
+        let dir = match std::fs::read_dir(REMOTEPROCS) {
+            Ok(entries) => entries.filter_map(|e| e.ok()).map(|e| e.path()).find(|d| {
+                std::fs::read_to_string(d.join("name")).is_ok_and(|n| n.trim().ends_with(&wanted))
+            }),
+            Err(e) => {
+                skyward_sys::kmsg(&format!("no processors to start: {e}"))?;
+                return Ok(());
+            }
+        };
+        let Some(dir) = dir else {
+            skyward_sys::kmsg(&format!("no {name} processor to start"))?;
+            continue;
+        };
+        if std::fs::read_to_string(dir.join("state")).is_ok_and(|s| s.trim() == "running") {
+            continue;
+        }
+        match std::fs::write(dir.join("state"), "start") {
+            Ok(()) => skyward_sys::kmsg(&format!("{name} started with its firmware in reach"))?,
+            Err(e) => skyward_sys::kmsg(&format!("{name} not started: {e}"))?,
+        }
+    }
+    Ok(())
+}
+
 /// The switch that has the kernel pass the firmware requests it cannot
 /// answer itself on to ueventd.
 #[cfg(target_os = "android")]
@@ -750,16 +806,62 @@ const FIRMWARE_SHOWN: &str = "/firmware";
 /// phone's own table mounts it, which is where the loaders of the secure
 /// world's apps look for theirs, and show it where the recovery's ueventd
 /// looks for the rest. Both stay when the recovery service starts again.
+/// Where the table cannot be read, as in fastbootd, which runs without the
+/// slot's partitions that hold it, the partition is mounted by name.
 #[cfg(target_os = "android")]
 fn mount_firmware(partition: &str) -> Result<()> {
     let shown = Path::new(FIRMWARE_SHOWN);
     if skyward_block::mount::is_mount_point(shown)? {
         return Ok(());
     }
-    let at = skyward_block::fstab::mount(partition)?;
+    let at = skyward_block::fstab::mount(partition).or_else(|e| {
+        mount_firmware_named(partition).with_context(|| format!("mount {partition} without the phone's own table ({e:#})"))
+    })?;
     std::fs::create_dir_all(shown).with_context(|| format!("make {}", shown.display()))?;
     skyward_block::mount::bind(&at, shown)?;
     skyward_sys::kmsg(&format!("{partition} is mounted on {}, shown at {}", at.display(), shown.display()))
+}
+
+/// Where the phone's own recovery mounts the firmware partition, by the
+/// name every phone with one gives it.
+#[cfg(target_os = "android")]
+const FIRMWARE_MNT: &str = "/vendor/firmware_mnt";
+
+/// Mount the firmware partition where the phone's own recovery mounts it,
+/// by the names every phone with one gives it, for where the phone's table
+/// cannot be read: fastbootd runs without the slot's partitions, and the
+/// table is on one of them.
+#[cfg(target_os = "android")]
+fn mount_firmware_named(partition: &str) -> Result<PathBuf> {
+    let at = Path::new(FIRMWARE_MNT);
+    if skyward_block::mount::is_mount_point(at)? {
+        return Ok(at.to_path_buf());
+    }
+    let suffix = skyward_block::slot_suffix()?.unwrap_or_default();
+    let named = Path::new(skyward_block::BY_NAME).join(format!("{partition}{suffix}"));
+    let device = match named.exists() {
+        true => named,
+        false => Path::new(skyward_block::BY_NAME).join(partition),
+    };
+    std::fs::create_dir_all(at).with_context(|| format!("make {}", at.display()))?;
+    skyward_block::mount::mount(&device, at, "vfat", &["ro".to_string()])
+        .with_context(|| format!("mount {}", device.display()))?;
+    Ok(at.to_path_buf())
+}
+
+/// Let the firmware partition go once the processors have their images:
+/// fastbootd writes whole partitions, and a filesystem still mounted from
+/// one it writes would keep reading what the write replaced. The recovery
+/// mounts it again when it comes back from fastboot.
+#[cfg(target_os = "android")]
+fn unmount_firmware() -> Result<()> {
+    for at in [FIRMWARE_SHOWN, FIRMWARE_MNT] {
+        let at = Path::new(at);
+        if skyward_block::mount::is_mount_point(at)? {
+            skyward_block::mount::umount(at).with_context(|| format!("unmount {}", at.display()))?;
+        }
+    }
+    Ok(())
 }
 
 /// What the phone's own secure services read to tell the secure world which
@@ -843,6 +945,33 @@ fn hand_to_service(_power: Power) -> Result<()> {
     anyhow::bail!("a host has no recovery service to hand a power operation to")
 }
 
+/// How long the partitions read first may take to be linked under by-name.
+/// The wait stays inside the ten seconds of silence the watcher forgives a
+/// system that has not yet reached its pages.
+#[cfg(target_os = "android")]
+const PARTITIONS_WAIT: std::time::Duration = std::time::Duration::from_secs(8);
+
+/// Wait until the partitions read before the pages are up are linked under
+/// by-name: the bootloader's message, and the metadata and super the slot is
+/// laid out on. ueventd makes those links as the kernel finds the phone's
+/// partitions, and a phone whose ueventd is still at it when init starts the
+/// recovery service would otherwise find misc missing and end the system
+/// with it.
+#[cfg(target_os = "android")]
+fn wait_for_partitions() -> Result<()> {
+    let until = std::time::Instant::now() + PARTITIONS_WAIT;
+    for name in ["misc", "metadata", "super"] {
+        let path = Path::new(skyward_block::BY_NAME).join(name);
+        while !path.exists() {
+            if std::time::Instant::now() >= until {
+                anyhow::bail!("{name} is not linked under {} after {} seconds", skyward_block::BY_NAME, PARTITIONS_WAIT.as_secs());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    }
+    Ok(())
+}
+
 fn recovery() -> Result<()> {
     // Before the folder is even made: a panic in the setup below should be
     // the one that gets written, not one that goes unrecorded because the
@@ -878,6 +1007,11 @@ fn recovery() -> Result<()> {
         }
         skyward_sys::set_prop("sys.usb.config", "adb")?;
         beat();
+        // The phone's partitions are linked under by-name by ueventd as the
+        // kernel finds them, which on some phones is after init has started
+        // the recovery service: what is read first is waited for rather than
+        // found missing.
+        wait_for_partitions()?;
         let misc = bcb::misc();
         let message = bcb::read(&misc)?;
         let request = message.request();
@@ -949,7 +1083,28 @@ fn recovery() -> Result<()> {
             // erasing them, which may take super with them, and undoing
             // shared blocks, which writes to the slot's own.
             let mut programs = cfg.services.clone();
-            if !matches!(request.work, bcb::Work::Fastboot | bcb::Work::WipeAb { .. } | bcb::Work::UnshareBlocks) {
+            if matches!(request.work, bcb::Work::Fastboot | bcb::Work::WipeAb { .. } | bcb::Work::UnshareBlocks) {
+                // These run without the slot's partitions, but the firmware
+                // partition is not one of them: mounted and its processors
+                // started, the charger's driver makes the battery the pages
+                // show. A failure leaves the work as it was, so it goes to
+                // the kernel log.
+                if let Err(e) = bring_up_firmware(&cfg) {
+                    skyward_sys::kmsg(&format!("firmware not brought up: {e:#}"))?;
+                }
+                // Fastbootd writes whole partitions, the firmware partition
+                // among them. The processors hold their images in memory once
+                // started, so the partition is let go before fastbootd takes
+                // the port: a filesystem still mounted from it would keep
+                // reading what the write replaced. The pages keep their
+                // battery, and the recovery mounts it again on coming back.
+                if matches!(request.work, bcb::Work::Fastboot) {
+                    match unmount_firmware() {
+                        Ok(()) => skyward_sys::kmsg("the firmware partition is let go for fastboot")?,
+                        Err(e) => skyward_sys::kmsg(&format!("the firmware partition stays mounted: {e:#}"))?,
+                    }
+                }
+            } else {
                 programs.extend(prepare(&cfg, booted_slot()?)?);
             }
             // Mounting super and starting what runs from it is the longest
